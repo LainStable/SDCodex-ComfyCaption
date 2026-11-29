@@ -347,7 +347,27 @@ const API = '/comfy-caption/api';
 let images     = [];      // current page array from /api/images
 let allImages  = [];      // flattened for grid filtering (loaded pages)
 let activeIdx  = -1;
+let activeMedia = null;   // active image metadata (from allImages or embedded browser)
 let folderPath = '';
+let cachedGalleryRoot = '';
+const getActiveMedia = () => (activeIdx >= 0 ? allImages[activeIdx] : activeMedia);
+
+function notify(msg, tone = 'info') {
+  let el = document.getElementById('caption-toast');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'caption-toast';
+    el.className = 'fixed bottom-4 left-1/2 -translate-x-1/2 z-50 px-3 py-1.5 rounded border text-code-sm font-code-sm shadow-lg transition-opacity duration-200 pointer-events-none';
+    document.body.appendChild(el);
+  }
+  el.style.background = tone === 'error' ? 'rgba(127,29,29,0.95)' : 'rgba(24,27,37,0.95)';
+  el.style.borderColor = tone === 'error' ? 'rgba(239,68,68,0.6)' : 'rgba(99,102,241,0.5)';
+  el.style.color = '#dfe2ef';
+  el.textContent = msg;
+  el.style.opacity = '1';
+  clearTimeout(el._t);
+  el._t = setTimeout(() => { el.style.opacity = '0'; }, 3500);
+}
 let page = 1, totalPages = 1, totalImages = 0;
 let filter = 'all';       // 'all' | 'tagged' | 'untagged'
 let batchPollTimer = null;
@@ -638,6 +658,7 @@ function selectImage(idx) {
   activeIdx = idx;
   const img = allImages[idx];
   if (!img) return;
+  activeMedia = img;
 
   // Update active visual
   document.querySelectorAll('.asset-card').forEach(c => c.classList.remove('active'));
@@ -698,13 +719,14 @@ document.getElementById('btn-clear-caption').addEventListener('click', () => {
 });
 
 async function saveCaption() {
-  const img = allImages[activeIdx];
-  if (!img || !folderPath) return;
+  const img = getActiveMedia();
+  const targetFolder = (img && img.folderPath) || folderPath;
+  if (!img || !targetFolder) { notify('Select an image first', 'error'); return; }
   const text = captionEditor.value.trim();
   try {
     const r = await fetch(`${API}/save-caption`, {
       method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ folderPath, fileName: img.file, caption: text }),
+      body: JSON.stringify({ folderPath: targetFolder, fileName: img.file, caption: text }),
     });
     const d = await r.json();
     if (d.ok) {
@@ -713,23 +735,26 @@ async function saveCaption() {
       setTimeout(() => captionSaved.classList.add('hidden'), 2000);
       renderTagCloud(text);
       renderGrid();
+    } else {
+      notify('Save failed: ' + (d.error || 'Unknown error'), 'error');
     }
-  } catch(e) { alert('Save failed: ' + e.message); }
+  } catch(e) { notify('Save failed: ' + e.message, 'error'); }
 }
 
 // ─── Single caption ───────────────────────────────────────────────────────────
 document.getElementById('btn-caption-single').addEventListener('click', async () => {
-  const img = allImages[activeIdx];
-  if (!img) return;
+  const img = getActiveMedia();
+  const targetFolder = (img && img.folderPath) || folderPath;
+  if (!img || !targetFolder) { notify('Select an image first', 'error'); return; }
   const model = modelSelect.value;
-  if (!model) { alert('Select a model first (click Connect to load models)'); return; }
+  if (!model) { notify('Select a model first (click Connect to load models)', 'error'); return; }
 
   singleSpinner.classList.remove('hidden');
   try {
     const r = await fetch(`${API}/caption-single`, {
       method: 'POST', headers: {'Content-Type':'application/json'},
       body: JSON.stringify({
-        folderPath: folderPath,
+        folderPath: targetFolder,
         fileName: img.file,
         prompt: promptInput.value,
         lmStudioUrl: lmUrl.value,
@@ -748,17 +773,18 @@ document.getElementById('btn-caption-single').addEventListener('click', async ()
       renderTagCloud(d.caption);
       renderGrid();
     } else {
-      alert('Caption error: ' + (d.error || 'Unknown'));
+      notify('Caption error: ' + (d.error || 'Unknown'), 'error');
     }
-  } catch(e) { alert('Caption failed: ' + e.message); }
+  } catch(e) { notify('Caption failed: ' + e.message, 'error'); }
   finally { singleSpinner.classList.add('hidden'); }
 });
 
 // ─── Download workflow ────────────────────────────────────────────────────────
 document.getElementById('btn-dl-workflow').addEventListener('click', () => {
-  const img = allImages[activeIdx];
-  if (!img || !img.hasWorkflow) { alert('No embedded workflow in this image'); return; }
-  window.location = `${API}/workflow?folderPath=${encodeURIComponent(folderPath)}&file=${encodeURIComponent(img.file)}`;
+  const img = getActiveMedia();
+  const targetFolder = (img && img.folderPath) || folderPath;
+  if (!img || !targetFolder || !img.hasWorkflow) { notify('No embedded workflow in this image', 'error'); return; }
+  window.location = `${API}/workflow?folderPath=${encodeURIComponent(targetFolder)}&file=${encodeURIComponent(img.file)}`;
 });
 
 // ─── Batch caption ────────────────────────────────────────────────────────────
@@ -912,11 +938,13 @@ const GALLERY_STATUS = '/comfy-caption/gallery/api/status';
 const trimPath = (p) => String(p || '').replace(/\/+$/, '');
 
 async function galleryRoot() {
+  if (cachedGalleryRoot) return cachedGalleryRoot;
   try {
     const response = await fetch(GALLERY_STATUS, { cache: 'no-store', credentials: 'same-origin' });
     if (!response.ok) return '';
     const data = await response.json();
-    return trimPath(data.root);
+    cachedGalleryRoot = trimPath(data.root);
+    return cachedGalleryRoot;
   } catch (_) { return ''; }
 }
 
@@ -938,47 +966,97 @@ async function syncBrowserFolder(path) {
   if (captionBrowser.src !== absSrc) captionBrowser.src = src;
 }
 
-function handleCaptionMedia(data) {
-  const { file, path, url } = data || {};
+async function handleCaptionMedia(data) {
+  const { file, path, folder, relativePath, url } = data || {};
   if (!file || !url) return;
 
+  const root = cachedGalleryRoot || await galleryRoot();
+  const relDir = trimPath(
+    folder !== undefined
+      ? folder
+      : (relativePath && relativePath.includes('/') ? relativePath.slice(0, relativePath.lastIndexOf('/')) : '')
+  ).replace(/^\/+/, '');
+  const resolvedFolder = root
+    ? (relDir ? `${root}/${relDir}` : root)
+    : folderPath;
+
   let idx = -1;
-  if (url) idx = allImages.findIndex(img => img.url === url);
-  if (idx < 0) {
-    const matches = allImages.filter(img => img.file === file);
-    if (matches.length === 1) {
-      idx = allImages.indexOf(matches[0]);
-    } else if (matches.length > 1 && path) {
-      const normPath = String(path).replace(/^\/+/, '').toLowerCase();
-      for (const img of matches) {
-        const imgUrl = String(img.url || '').toLowerCase();
-        if (normPath && (imgUrl.includes(normPath) || imgUrl.includes(encodeURIComponent(normPath)))) {
-          idx = allImages.indexOf(img);
-          break;
+  if (!resolvedFolder || resolvedFolder === folderPath) {
+    if (url) idx = allImages.findIndex(img => img.url === url);
+    if (idx < 0) {
+      const matches = allImages.filter(img => img.file === file);
+      if (matches.length === 1) {
+        idx = allImages.indexOf(matches[0]);
+      } else if (matches.length > 1 && path) {
+        const normPath = String(path).replace(/^\/+/, '').toLowerCase();
+        for (const img of matches) {
+          const imgUrl = String(img.url || '').toLowerCase();
+          if (normPath && (imgUrl.includes(normPath) || imgUrl.includes(encodeURIComponent(normPath)))) {
+            idx = allImages.indexOf(img);
+            break;
+          }
         }
+        if (idx < 0) idx = allImages.indexOf(matches[0]);
+      } else if (matches.length > 0) {
+        idx = allImages.indexOf(matches[0]);
       }
-      if (idx < 0) idx = allImages.indexOf(matches[0]);
-    } else if (matches.length > 0) {
-      idx = allImages.indexOf(matches[0]);
     }
   }
 
   if (idx >= 0) {
     selectImage(idx);
-  } else {
-    activeIdx = -1;
-    activeImg.src = url;
-    activeImg.alt = file;
-    activeImg.classList.remove('hidden');
-    imgPlaceholder.classList.add('hidden');
-    imgOverlay.classList.remove('hidden');
-    imgName.textContent = file;
-    imgDims.textContent = '';
-    activeImg.addEventListener('load', function onFallbackLoad() {
-      if (activeIdx === -1 && activeImg.naturalWidth) {
-        imgDims.textContent = `${activeImg.naturalWidth}×${activeImg.naturalHeight}`;
+    return;
+  }
+
+  activeIdx = -1;
+  const media = {
+    file,
+    folderPath: resolvedFolder,
+    url,
+    caption: '',
+    hasCaption: false,
+    hasWorkflow: false,
+  };
+  activeMedia = media;
+
+  activeImg.src = url;
+  activeImg.alt = file;
+  activeImg.classList.remove('hidden');
+  imgPlaceholder.classList.add('hidden');
+  imgOverlay.classList.remove('hidden');
+  imgName.textContent = file;
+  imgDims.textContent = '';
+  captionEditor.value = '';
+  renderTagCloud('');
+  sdPos.textContent = '—';
+  sdNeg.textContent = '—';
+  sdSet.textContent = '—';
+  sdWf.textContent = '—';
+
+  activeImg.addEventListener('load', function onFallbackLoad() {
+    if (activeMedia === media && activeImg.naturalWidth && !imgDims.textContent) {
+      imgDims.textContent = `${activeImg.naturalWidth}×${activeImg.naturalHeight}`;
+    }
+  }, { once: true });
+
+  if (resolvedFolder) {
+    try {
+      const infoRes = await fetch(
+        `${API}/image-info?folderPath=${encodeURIComponent(resolvedFolder)}&file=${encodeURIComponent(file)}`,
+        { cache: 'no-store' }
+      );
+      if (infoRes.ok && activeMedia === media) {
+        const info = await infoRes.json();
+        Object.assign(media, info);
+        captionEditor.value = info.caption || '';
+        renderTagCloud(info.caption || '');
+        sdPos.textContent = info.sdPrompt || '—';
+        sdNeg.textContent = info.sdNegative || '—';
+        sdSet.textContent = info.sdSetting || '—';
+        sdWf.textContent = info.hasWorkflow ? '✓ Embedded workflow' : '—';
+        if (info.width) imgDims.textContent = `${info.width}×${info.height}`;
       }
-    }, { once: true });
+    } catch (_) {}
   }
 }
 

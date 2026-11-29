@@ -2436,7 +2436,8 @@ function renderGridView() {
             const latest = mediaFiles.indexOf(file);
             if (latest < 0) return;
             if (CAPTION_EMBED) {
-                let relative = settingsApi.relativeMediaPath(activeSource, file);
+                const fullRelative = settingsApi.relativeMediaPath(activeSource, file);
+                let relative = fullRelative;
                 if (currentFolder) {
                     const prefix = `${currentFolder}/`;
                     if (relative.startsWith(prefix)) relative = relative.slice(prefix.length);
@@ -2445,6 +2446,8 @@ function renderGridView() {
                     window.parent.postMessage({
                         type: 'sdcodex:caption-media',
                         file: filename,
+                        folder: currentFolder || '',
+                        relativePath: fullRelative,
                         path: relative,
                         url: file
                     }, window.location.origin);

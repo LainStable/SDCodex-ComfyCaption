@@ -390,6 +390,59 @@ def get_file():
     return response
 
 
+def _build_image_entry(folder_path, fname):
+    """Build image metadata dict (caption, SD info, dimensions, workflow) for one file."""
+    img_path = os.path.join(folder_path, fname)
+    txt_path = os.path.join(folder_path, os.path.splitext(fname)[0] + ".txt")
+
+    caption = ""
+    if os.path.isfile(txt_path):
+        try:
+            with open(txt_path, "r", encoding="utf-8") as fh:
+                caption = fh.read()
+        except Exception:
+            pass
+
+    sd = _read_sd_info(img_path)
+
+    width = height = 0
+    if _PIL_OK:
+        try:
+            with Image.open(img_path) as _im:
+                width, height = _im.size
+        except Exception:
+            pass
+
+    return {
+        "file": fname,
+        "folderPath": folder_path,
+        "caption": caption,
+        "sdPrompt": sd["sdPrompt"],
+        "sdNegative": sd["sdNegative"],
+        "sdSetting": sd["sdSetting"],
+        # Live disk URL (cached, lazy-loaded) instead of an inline data URL.
+        "url": f"/comfy-caption/api/file?folderPath={quote(folder_path)}&file={quote(fname)}",
+        "hasCaption": bool(caption),
+        "hasWorkflow": _extract_comfy_workflow(img_path) is not None,
+        "width": width,
+        "height": height,
+        "size": os.path.getsize(img_path),
+    }
+
+
+@caption_bp.get("/image-info")
+def get_image_info():
+    """Return caption, SD metadata, dimensions, and workflow flag for one image."""
+    folder_path = (request.args.get("folderPath") or "").strip("\"'") or get_caption_root()
+    fname = os.path.basename(request.args.get("file") or "")
+    if not folder_path or not fname:
+        return jsonify({"error": "folderPath and file are required"}), 400
+    image_path = os.path.join(folder_path, fname)
+    if not _is_safe_path(folder_path, image_path) or not os.path.isfile(image_path):
+        return jsonify({"error": "Image file not found"}), 404
+    return jsonify(_build_image_entry(folder_path, fname))
+
+
 @caption_bp.get("/images")
 def get_images():
     """List images in a folder with captions + SD metadata (paginated)."""
@@ -411,43 +464,7 @@ def get_images():
     total_pages = max(1, (total + limit - 1) // limit)
     page_files = image_files[(page - 1) * limit : (page - 1) * limit + limit]
 
-    results = []
-    for fname in page_files:
-        img_path = os.path.join(folder_path, fname)
-        txt_path = os.path.join(folder_path, os.path.splitext(fname)[0] + ".txt")
-
-        caption = ""
-        if os.path.isfile(txt_path):
-            try:
-                with open(txt_path, "r", encoding="utf-8") as fh:
-                    caption = fh.read()
-            except Exception:
-                pass
-
-        sd = _read_sd_info(img_path)
-
-        width = height = 0
-        if _PIL_OK:
-            try:
-                with Image.open(img_path) as _im:
-                    width, height = _im.size
-            except Exception:
-                pass
-
-        results.append({
-            "file": fname,
-            "caption": caption,
-            "sdPrompt": sd["sdPrompt"],
-            "sdNegative": sd["sdNegative"],
-            "sdSetting": sd["sdSetting"],
-            # Live disk URL (cached, lazy-loaded) instead of an inline data URL.
-            "url": f"/comfy-caption/api/file?folderPath={quote(folder_path)}&file={quote(fname)}",
-            "hasCaption": bool(caption),
-            "hasWorkflow": _extract_comfy_workflow(img_path) is not None,
-            "width": width,
-            "height": height,
-            "size": os.path.getsize(img_path),
-        })
+    results = [_build_image_entry(folder_path, fname) for fname in page_files]
 
     return jsonify({
         "images": results,
